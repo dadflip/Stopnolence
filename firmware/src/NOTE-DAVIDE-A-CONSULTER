@@ -1,0 +1,1 @@
+En cas de problème, juste fallback en copiant le contenu du main.cpp.txt dans /src/archives/v1-fonctionnelle/ dans le main.cpp pour revenir à ce qui fonctionnait hier (sans m5screen_manager.cpp/.h et vibration_manager.cpp/.h)

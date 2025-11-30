@@ -5,277 +5,359 @@
 #include <M5GFX.h>
 #include "EEPROM.h"
 #include "Preferences.h"
-#include "network_espnow.h"
+#include "network_espnow.h" // Custom ESP-NOW communication handler
 #include "time.h"
 
-/* ======= SCROLL MODULE ======= */
+/* ======= SCROLL MODULE (rotary encoder input) ======= */
 #include "m5unit_scroll.h"
 M5UnitScroll scroll;
 
-Preferences preferences;
+// ================== INTERNAL MODULAR MANAGERS ==================
+// Headers reference external implementations (defined in .cpp files)
+// -> ScreenManager   : all UI drawing logic
+// -> VibrationManager: motor control / intensity feedback
+#include "vibration_manager.h"
+#include "m5screen_manager.h"
 
+// ================= global objects & app variables =================
+Preferences preferences; // Non-volatile config storage
+uint8_t channel_number;   // ← remplacer int par uint8_t
+bool flag_start;         // Triggered from ESP-NOW reception
+int intervalVibration;   // Remote vibration duration via ESP-NOW
+esp_now_encoder_data_t encoder_msg;   //  <── AJOUT OBLIGATOIRE
+
+// ========= MODES / STATES =========
 #define IDLE 0
 #define CHANNEL_CHOICE 1
 #define SLEEP 2
+#define MENU_CONFIG 3
 
-// ======================= SCREEN MANAGER =======================
-class ScreenManager {
+// ===== runtime managers =====
+VibrationManager vibrationManager;          // Motor driver
+ScreenManager screenManager;                // Display controller
+MenuManager menuManager(&vibrationManager); // Interactive menu UI
+
+// ===================================================================
+//  STATE MANAGER
+//  Handles device interaction flow, UI navigation, sleep and power.
+// ===================================================================
+class StateManager
+{
 public:
-    void initScreen() {
-        M5.Display.setRotation(0);
-        M5.Display.clear(LIGHTGREY);
-        M5.Display.setTextColor(BLACK);
-        M5.Display.setTextDatum(CC_DATUM);
-        M5.Display.setFont(&Orbitron_Light_24);
-        M5.Display.setTextSize(1);
-    }
-
-    void screenBackground() {
-        M5.Display.drawString("Batterie", 135/2, 190);
-    }
-
-    void upgradeScreen() {
-        M5.Display.fillRect(0,205,135,30,LIGHTGREY);
-        M5.Display.drawString(String(StickCP2.Power.getBatteryLevel()), 135/2, 220);
-    }
-
-    void upgradeScreenChannel() {
-        M5.Display.fillRect(0,35,135,30,YELLOW);
-        M5.Display.fillRect(0,205,135,30,YELLOW);
-        M5.Display.drawString(String(channel_number),135/2,50);
-        M5.Display.drawString(String(StickCP2.Power.getBatteryLevel()),135/2,220);
-    }
-
-    void screenBackgroundChannel() {
-        M5.Display.drawString("Channel",135/2,20);
-        M5.Display.drawString("Batterie",135/2,190);
-    }
-
-    /* ===== AFFICHAGE INTENSITÉ ===== */
-    void displayIntensity(uint8_t i){
-        M5.Display.fillRect(0,80,135,50,BLACK);
-        M5.Display.setTextColor(WHITE);
-        M5.Display.drawString("INTENSITY", 67, 90);
-        M5.Display.drawString(String(i), 67, 110);
-        M5.Display.setTextColor(BLACK);
-    }
-};
-
-// ======================= VIBRATION MANAGER =======================
-class VibrationManager {
-public:
-    bool state_vibration=false;
-    const int pin = G26;
-    int intensity=255;
-
-    // === Auto stimulation ===
-    unsigned long lastScrollTime = 0;
-    unsigned long lastAutoStep   = 0;
-    uint8_t minAuto      = 30;        // seuil auto-boost
-    uint8_t autoStep     = 2;         // montée progressive
-    uint32_t autoDelay   = 30000;      // inactivité avant relance
-    uint32_t autoSpeed   = 800;       // vitesse montée
-
-    void begin(int pwmIntensity=255){
-        intensity=pwmIntensity;
-        pinMode(pin,OUTPUT);
-        stop();
-    }
-
-    void toggle(){
-        state_vibration=!state_vibration;
-        analogWrite(pin, state_vibration ? intensity : 0);
-    }
-
-    void start(int pwmValue=255){
-        intensity=constrain(pwmValue,0,255);
-        analogWrite(pin,intensity);
-        state_vibration=true;
-        lastScrollTime=millis();
-        Serial.printf("START VIBRATION %d\n",intensity);
-    }
-
-    void stop(){
-        state_vibration=false;
-        analogWrite(pin,0);
-    }
-
-    // ==== AUTO-REBOOST PROGRESSIF ====
-    void updateAutonomousIncrease() {
-        if (!state_vibration) return;
-
-        if (millis() - lastScrollTime > autoDelay && intensity < 200) {
-            if (millis() - lastAutoStep > autoSpeed) {
-                intensity = constrain(intensity + autoStep, minAuto, 255);
-                analogWrite(pin, intensity);
-                lastAutoStep = millis();
-            }
-        }
-    }
-};
-
-VibrationManager vibrationManager;
-
-// ======================= STATE MANAGER =======================
-class StateManager {
-public:
-    int state=IDLE;
-    bool sleep_state=false;
-    long timerScreenSleep=0;
-    long intervalScreenSleep=10000;
-    unsigned long timer_holding=0;
-    bool start_holding=false;
-    int time_screen=2;
+    int state = IDLE;
+    bool sleep_state = false;
+    long timerScreenSleep = 0;
+    long intervalScreenSleep = 10000; // Auto-sleep timeout (ms)
+    unsigned long timer_holding = 0;  // Power hold counter
+    bool start_holding = false;
+    int time_screen = 2; // Seconds required to power-off
 
     ScreenManager *screenManager;
     VibrationManager *vibrationManager;
+    MenuManager *menuManager;
 
-    StateManager(ScreenManager *sm,VibrationManager *vm):screenManager(sm),vibrationManager(vm){}
+    StateManager(ScreenManager *sm, VibrationManager *vm, MenuManager *mm)
+        : screenManager(sm), vibrationManager(vm), menuManager(mm) {}
 
-    void update(){
-        M5.update();
-        handleDoubleClick();
-        switch(state){
-            case IDLE: handleIdle(); break;
-            case CHANNEL_CHOICE: handleChannelChoice(); break;
-            case SLEEP: handleSleep(); break;
+    // Main loop-driven event dispatcher
+    void update()
+    {
+        M5.update();         // Must be called every frame
+        handleDoubleClick(); // BtnA double click = toggle motor
+
+        if (state != SLEEP) // Power button hold disabled during sleep
+            handlePowerHold();
+
+        switch (state)
+        { // Minimal state machine
+        case IDLE:
+            handleIdle();
+            break;
+        case CHANNEL_CHOICE:
+            handleChannelChoice();
+            break;
+        case SLEEP:
+            handleSleep();
+            break;
+        case MENU_CONFIG:
+            handleMenuConfig();
+            break;
         }
-        handlePowerHold();
-        delay(10);
+        delay(10); // UI smoothing + debounce relief
     }
 
 private:
-    unsigned long lastClickTime=0;
-    const unsigned long doubleClickDelay=400;
+    unsigned long lastClickTime = 0;
+    const unsigned long doubleClickDelay = 400; // Window for double tap
 
-    void handleDoubleClick(){
-        if(M5.BtnA.wasClicked()){
-            unsigned long now=millis();
-            if(now-lastClickTime<doubleClickDelay){
-                vibrationManager->toggle();
-                lastClickTime=0;
-            } else lastClickTime=now;
+    // ================= BUTTON A DOUBLE PRESS =================
+    void handleDoubleClick()
+    {
+        if (M5.BtnA.wasClicked())
+        {
+            unsigned long now = millis();
+            if (now - lastClickTime < doubleClickDelay)
+            {
+                vibrationManager->toggle(); // Fast ON/OFF control
+                screenManager->displayIntensity(vibrationManager->intensity);
+                lastClickTime = 0; // Reset recognition cycle
+            }
+            else
+                lastClickTime = now;
         }
     }
 
-    void handleIdle(){
-        if(M5.BtnPWR.wasClicked()){
+    // ======================== IDLE MODE ========================
+    // Default home screen + free scroll vibration control
+    void handleIdle()
+    {
+
+        // Short power press → go to channel setup
+        if (M5.BtnPWR.wasClicked())
+        {
             M5.Display.clear(YELLOW);
             screenManager->screenBackgroundChannel();
-            screenManager->upgradeScreenChannel();
-            state=CHANNEL_CHOICE;
+            screenManager->upgradeScreenChannel(channel_number, M5.Power.getBatteryLevel());
+            state = CHANNEL_CHOICE;
         }
-        if(millis()-timerScreenSleep>intervalScreenSleep && !sleep_state)
-            state=SLEEP;
+
+        // Button B = enter menu configuration
+        if (M5.BtnB.wasClicked())
+        {
+            menuManager->enterMenu();
+            state = MENU_CONFIG;
+            timerScreenSleep = millis();
+        }
+
+        // Automatic screen sleep if no interaction
+        if (millis() - timerScreenSleep > intervalScreenSleep && !sleep_state)
+        {
+            state = SLEEP;
+        }
+        else
+        {
+            // Live UI refresh (battery + intensity overlay)
+            screenManager->upgradeScreen(M5.Power.getBatteryLevel());
+            if (vibrationManager->state_vibration)
+                screenManager->displayIntensity(vibrationManager->intensity);
+        }
+
+        // If device was already asleep, any button wakes display
+        if (sleep_state && (M5.BtnA.wasClicked() || M5.BtnB.wasClicked() || M5.BtnPWR.wasClicked()))
+        {
+            sleep_state = false;
+            M5.Display.wakeup();
+            screenManager->clearScreen();
+            screenManager->screenBackground();
+            screenManager->upgradeScreen(M5.Power.getBatteryLevel());
+            timerScreenSleep = millis();
+            state = IDLE;
+        }
     }
 
-    void handleChannelChoice(){
-        if(M5.BtnPWR.wasClicked()){
+    // ======================== CHANNEL SELECTION UI ========================
+    // Allows storage in NVS + reboot after save
+    void handleChannelChoice()
+    {
+
+        // Exit without saving
+        if (M5.BtnPWR.wasClicked())
+        {
             M5.Display.clear(LIGHTGREY);
             screenManager->screenBackground();
-            screenManager->upgradeScreen();
-            state=IDLE;
+            screenManager->upgradeScreen(M5.Power.getBatteryLevel());
+            state = IDLE;
         }
-        if(M5.BtnB.wasClicked()){
-            timerScreenSleep=millis();
+
+        // B increments channel (loop 1..8)
+        if (M5.BtnB.wasClicked())
+        {
+            timerScreenSleep = millis();
             channel_number++;
-            if(channel_number>8) channel_number=1;
-            screenManager->upgradeScreenChannel();
+            if (channel_number > 8)
+                channel_number = 1;
+            screenManager->upgradeScreenChannel(channel_number, M5.Power.getBatteryLevel());
         }
-        if(M5.BtnA.wasClicked()){
-            preferences.putInt("channel",channel_number);
-            M5.Display.drawString("Saved",67,100);
-            ESP.restart();
+
+        // A saves to flash then restart -> ensures new wireless config takes effect
+        if (M5.BtnA.wasClicked())
+        {
+            preferences.putInt("channel", channel_number);
+            M5.Display.drawString("Saved", 67, 100);
+            delay(500);
+            ESP.restart(); // Soft reboot reloads radio config
         }
-        if(millis()-timerScreenSleep>intervalScreenSleep && !sleep_state)
-            state=SLEEP;
+
+        // Sleep timeout
+        if (millis() - timerScreenSleep > intervalScreenSleep && !sleep_state)
+            state = SLEEP;
     }
 
-    void handleSleep(){
-        sleep_state=true;
-        M5.Display.sleep();
-        state=IDLE;
-    }
+    // ======================== MENU NAVIGATION ========================
+    void handleMenuConfig()
+    {
 
-    void handlePowerHold(){
-        if(M5.BtnPWR.isHolding()){
-            timerScreenSleep=millis();
-            if(!start_holding){
-                M5.Display.fillRect(0,60,135,60,RED);
-                M5.Display.setTextDatum(CC_DATUM);
-                M5.Display.setFont(&Orbitron_Light_24);
-                M5.Display.drawString("Power Off :",67,70);
-                M5.Display.drawString(String(time_screen)+"s",67,90);
-                start_holding=true;
-                timer_holding=millis();
-            }
-            if(millis()-timer_holding>1000){
-                time_screen--;
-                timer_holding=millis();
-                M5.Display.fillRect(0,60,135,60,RED);
-                M5.Display.drawString("Power Off :",67,70);
-                M5.Display.drawString(String(time_screen)+"s",67,90);
-            }
-        }
-
-        if(M5.BtnPWR.wasReleasedAfterHold()){
-            timer_holding=0;
-            time_screen=2;
-            M5.Display.clear(LIGHTGREY);
+        // B = exit menu UI
+        if (M5.BtnB.wasClicked())
+        {
+            menuManager->exitMenu();
+            state = IDLE;
+            screenManager->clearScreen();
             screenManager->screenBackground();
-            screenManager->upgradeScreen();
+            screenManager->upgradeScreen(M5.Power.getBatteryLevel());
+            timerScreenSleep = millis();
+            return;
+        }
+
+        // A = confirm/select node inside menu tree
+        if (M5.BtnA.wasClicked())
+        {
+            menuManager->handleButtonA();
+            timerScreenSleep = millis();
+
+            // If menu closed internally → return home screen
+            if (!menuManager->isInMenu())
+            {
+                state = IDLE;
+                screenManager->clearScreen();
+                screenManager->screenBackground();
+                screenManager->upgradeScreen(M5.Power.getBatteryLevel());
+            }
+        }
+
+        // Standard auto-screen-off
+        if (millis() - timerScreenSleep > intervalScreenSleep && !sleep_state)
+            state = SLEEP;
+    }
+
+    // ======================== SCREEN SLEEP / ENERGY SAVE ========================
+    void handleSleep()
+    {
+        sleep_state = true;
+        M5.Display.sleep(); // Low-power mode
+        state = IDLE;       // Remains IDLE but stays blank until key press
+    }
+
+    // ======================== POWER-OFF LONG HOLD ========================
+    void handlePowerHold()
+    {
+        if (M5.BtnPWR.isHolding())
+        {
+            timerScreenSleep = millis();
+
+            // Draw initial confirmation
+            if (!start_holding)
+            {
+                screenManager->drawPowerOffMessage(time_screen);
+                start_holding = true;
+                timer_holding = millis();
+            }
+
+            // Countdown every second
+            if (millis() - timer_holding > 1000)
+            {
+                time_screen--;
+                timer_holding = millis();
+                screenManager->drawPowerOffMessage(time_screen);
+
+                // Shutdown when countdown reaches zero
+                if (time_screen <= 0)
+                {
+                    M5.Display.clear(TFT_BLACK);
+                    M5.Display.drawString("GOODBYE", 67, 120);
+                    delay(1000);
+                    M5.Power.deepSleep(); // Full hardware shutdown
+                }
+            }
+        }
+
+        // Cancel hold → reset countdown + redraw home
+        if (M5.BtnPWR.wasReleasedAfterHold())
+        {
+            timer_holding = 0;
+            time_screen = 2;
+            screenManager->clearScreen();
+            screenManager->screenBackground();
+            screenManager->upgradeScreen(M5.Power.getBatteryLevel());
+            start_holding = false;
         }
     }
 };
 
-ScreenManager screenManager;
-StateManager stateManager(&screenManager,&vibrationManager);
+StateManager stateManager(&screenManager, &vibrationManager, &menuManager);
 
 // =============================== SETUP ===============================
-void setup(){
+// Init device, load channel config, start scroll unit + ESP-NOW
+void setup()
+{
     M5.begin();
     Serial.begin(115200);
 
-    preferences.begin("my-app",false);
-    channel_number = preferences.getInt("channel",6);
+    preferences.begin("my-app", false);
+    channel_number = preferences.getInt("channel", 6); // Default = 6
 
-    screenManager.initScreen();
+    screenManager.initScreen(); // Display boot layout
     screenManager.screenBackground();
-    screenManager.upgradeScreen();
-    vibrationManager.begin(255);
+    screenManager.upgradeScreen(M5.Power.getBatteryLevel());
+    vibrationManager.begin(255); // Max motor intensity allowed
 
-    scroll.begin(&Wire,SCROLL_ADDR,32,33,400000);
+    scroll.begin(&Wire, SCROLL_ADDR, G32, G33, 400000); // I2C @ 400kHz
     scroll.resetEncoder();
 
-    initESPNOW();
+    initESPNOW(); // Wireless activation
 }
 
 // =============================== LOOP ===============================
-void loop(){
-    stateManager.update();
+void loop()
+{
+    stateManager.update(); // Central logic dispatcher
 
-    // ---- SCROLL = CONTRÔLE MANUEL ----
-    int16_t inc = scroll.getIncEncoderValue()*10;
-    if(inc!=0){
-        vibrationManager.intensity = constrain(vibrationManager.intensity + inc, 0, 255);
-        vibrationManager.lastScrollTime = millis(); // Reset auto-ramp
-        if(vibrationManager.state_vibration) analogWrite(vibrationManager.pin,vibrationManager.intensity);
-        screenManager.displayIntensity(vibrationManager.intensity);
+    int16_t inc = scroll.getIncEncoderValue(); // Rotary delta
+
+    if (stateManager.state == MENU_CONFIG)
+    {
+        /* Scroll navigates menu item list instead of intensity */
+        menuManager.updateMenu(inc);
     }
 
-    // ---- AUTO INCRÉMENTATION ANTI-SOMMEIL ----
-    vibrationManager.updateAutonomousIncrease();
+    else if (stateManager.state == IDLE)
+    {
+        /* Manual real-time vibration intensity control */
+        if (inc != 0)
+        {
+            int16_t step = inc * 10; // 10x sensitivity = smoother feel
+            vibrationManager.intensity = constrain(vibrationManager.intensity + step, 0, 255);
+            vibrationManager.lastScrollTime = millis();
 
-    // ---- BOUTON SCROLL = ON/OFF ----
-    if(scroll.getButtonStatus()){
+            if (vibrationManager.state_vibration)
+                analogWrite(vibrationManager.pin, vibrationManager.intensity);
+
+            screenManager.displayIntensity(vibrationManager.intensity);
+            stateManager.timerScreenSleep = millis(); // Prevent screen sleep
+        }
+
+        // Automatic vibration increase if enabled (anti-sleep mode)
+        vibrationManager.updateAutonomousIncrease();
+    }
+
+    // ================= CLICK SCROLL BUTTON = TOGGLE MOTOR =================
+    static bool lastButtonState = false;
+    bool currentButtonState = scroll.getButtonStatus();
+
+    if (currentButtonState && !lastButtonState && stateManager.state != MENU_CONFIG)
+    {
         vibrationManager.toggle();
-        delay(200);
+        screenManager.displayIntensity(vibrationManager.intensity);
+        stateManager.timerScreenSleep = millis();
     }
+    lastButtonState = currentButtonState;
 
-    // ---- ESP NOW TRIGGER ----
-    if(flag_start){
-        vibrationManager.start(intervalVibration);
-        flag_start=false;
+    // =============== REMOTE TRIGGER FROM ESP-NOW ===============
+    if (flag_start)
+    {
+        vibrationManager.start(intervalVibration); // Trigger timed vibration
+        screenManager.displayIntensity(vibrationManager.intensity);
+        stateManager.timerScreenSleep = millis();
+        flag_start = false;
     }
 }
-
